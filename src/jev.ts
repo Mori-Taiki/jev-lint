@@ -341,6 +341,7 @@ export class Jev implements AskClient {
 
   protected estimateUsd(tokens: number): number { return (tokens / 1_000_000) * USD_PER_MTOK; }
   protected measuredUsd(tokens: number, _usage: unknown): number { return this.estimateUsd(tokens); }
+  protected classifyError(status: number, body: string): JevErrorKind { return Jev.classify(status, body); }
   protected waitForRequest(ms: number): Promise<void> { return this.control.wait(ms); }
   protected async beforeRequest(): Promise<void> {}
   get endpointIdentity(): string { return this.baseUrl; }
@@ -418,14 +419,15 @@ export class Jev implements AskClient {
       const proxied = res.status === 403 && isHtml(text) ? " (an HTML page, not from the API: a proxy or firewall refused this request by its content)" : "";
       last = new JevError(`HTTP ${res.status}${proxied}: ${text.slice(0, 240)}`, {
         status: res.status,
-        kind: Jev.classify(res.status, text),
+        kind: this.classifyError(res.status, text),
       });
+      const retryHintMs = retryAfterMs(res.headers);
       if (res.status === 429) {
         this.pacer.throttled();
         this.rateLimited += 1;
         if (limited === this.rateLimitRetries) break;
         limited += 1;
-        await rateLimitWait(limited, this.rateLimitWaitMs, res.headers.get("retry-after"), this.control);
+        await rateLimitWait(limited, this.rateLimitWaitMs, retryHintMs, this.control);
         continue;
       }
       const transient = res.status >= 500;
@@ -433,7 +435,7 @@ export class Jev implements AskClient {
       last.kind = "transient";
       attempt += 1;
       this.retried += 1;
-      await backoff(attempt - 1, res.headers.get("retry-after"), this.control);
+      await backoff(attempt - 1, retryHintMs, this.control);
     }
     throw last;
   }
@@ -468,16 +470,29 @@ export class Jev implements AskClient {
   }
 }
 
+function retryAfterMs(headers: Headers): number | null {
+  const msHeader = headers.get("retry-after-ms");
+  if (msHeader !== null) {
+    const ms = Number.parseFloat(msHeader);
+    if (Number.isFinite(ms) && ms >= 0) return ms;
+  }
+  const secHeader = headers.get("retry-after");
+  if (secHeader !== null) {
+    const sec = Number.parseFloat(secHeader);
+    if (Number.isFinite(sec) && sec >= 0) return sec * 1000;
+  }
+  return null;
+}
+
 /**
  * The wait after a 429. The server sends no retry-after (honoured if it ever
  * does), and the pacer has already emptied its mirror, so this is short: the base,
  * growing by half per repeat, jittered so a burst of refused requests does
  * not come back as a burst, capped at 5 s.
  */
-function rateLimitWait(nth: number, baseMs: number, retryAfter?: string | null, control = new RequestControl()): Promise<void> {
-  const hinted = retryAfter ? Number.parseFloat(retryAfter) * 1000 : Number.NaN;
-  const wait = Number.isFinite(hinted)
-    ? hinted
+function rateLimitWait(nth: number, baseMs: number, hintedMs?: number | null, control = new RequestControl()): Promise<void> {
+  const wait = hintedMs !== null && hintedMs !== undefined && Number.isFinite(hintedMs)
+    ? hintedMs
     : Math.min(5_000, baseMs * 1.5 ** (nth - 1)) * (0.5 + Math.random());
   return control.wait(wait);
 }
@@ -487,10 +502,9 @@ function isHtml(body: string): boolean {
   return /^\s*</.test(body);
 }
 
-function backoff(attempt: number, retryAfter?: string | null, control = new RequestControl()): Promise<void> {
-  const hinted = retryAfter ? Number.parseFloat(retryAfter) * 1000 : Number.NaN;
-  const wait = Number.isFinite(hinted)
-    ? hinted
+function backoff(attempt: number, hintedMs?: number | null, control = new RequestControl()): Promise<void> {
+  const wait = hintedMs !== null && hintedMs !== undefined && Number.isFinite(hintedMs)
+    ? hintedMs
     : Math.min(20_000, 500 * 2 ** attempt) * (0.5 + Math.random());
   return control.wait(wait);
 }

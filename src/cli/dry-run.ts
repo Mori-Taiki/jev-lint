@@ -10,7 +10,8 @@ import type { Rule, RunResult } from "../types.ts";
 import type { Log, Options } from "./args.ts";
 
 export function printDryRun(result: RunResult, rules: Rule[], opts: Options, out: Log, log: Log): number {
-  const price = modelSpec(opts.model).inputUsdPerMillion;
+  const spec = modelSpec(opts.model);
+  const price = spec.inputUsdPerMillion;
   if (opts.format === "json") {
     out(JSON.stringify(dryRunDocument(result, rules, opts), null, 2));
     if (result.ignored?.unknownRules.length) {
@@ -29,7 +30,7 @@ export function printDryRun(result: RunResult, rules: Rule[], opts: Options, out
   }
   if (result.batches.length > 40) out(`  … and ${result.batches.length - 40} more`);
   out(`~${tokens.toLocaleString()} input tokens, ~$${((tokens / 1e6) * price).toFixed(5)}`);
-  if (modelSpec(opts.model).provider === "openrouter") out("Estimate uses the Jev token estimator before provider splitting; repeated state can add input. Live cost comes from usage.cost.");
+  if (spec.estimateNote) out(`Estimate uses the ${spec.estimateNote}`);
   // Per rule, dearest first: which rule to drop, or run alone, is a
   // decision the total cannot inform.
   if (rules.length > 1 && result.batches.length > 0) {
@@ -121,6 +122,7 @@ export function printDryRun(result: RunResult, rules: Rule[], opts: Options, out
 
 /** The plan as one document: what the text says, as fields. */
 export function dryRunDocument(result: RunResult, rules: Rule[], opts: Options): Record<string, unknown> {
+  const spec = modelSpec(opts.model);
   const tokens = result.batches.reduce((a, b) => a + b.estimatedTokens, 0);
   return {
     dryRun: true,
@@ -128,8 +130,8 @@ export function dryRunDocument(result: RunResult, rules: Rule[], opts: Options):
     cached: result.cachedCount ?? 0,
     requests: result.batches.length,
     tokens,
-    usd: (tokens / 1e6) * modelSpec(opts.model).inputUsdPerMillion,
-    ...(modelSpec(opts.model).provider === "openrouter" ? { estimateNote: "Jev token estimator before provider splitting; repeated state can add input. Live cost uses usage.cost." } : {}),
+    usd: (tokens / 1e6) * spec.inputUsdPerMillion,
+    ...(spec.estimateNote ? { estimateNote: spec.estimateNote } : {}),
     retry: result.retry ?? 1,
     batches: result.batches.map((b) => ({
       file: b.file,
@@ -139,7 +141,7 @@ export function dryRunDocument(result: RunResult, rules: Rule[], opts: Options):
       tokens: b.estimatedTokens,
       degraded: b.degraded ? { from: b.degraded.from, to: b.degraded.to, reason: b.degraded.reason } : null,
     })),
-    byRule: costByRule(result.batches, rules, modelSpec(opts.model).inputUsdPerMillion),
+    byRule: costByRule(result.batches, rules, spec.inputUsdPerMillion),
     commits: result.commits
       ? {
           ...result.commits,

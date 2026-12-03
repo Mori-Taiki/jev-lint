@@ -223,6 +223,31 @@ await testAsync("jev: a 429 that never clears is given up on, with the server's 
   assert.equal(calls, 4, "one attempt plus rateLimitRetries");
 });
 
+await testAsync("jev: HTTP 429 honors retry-after-ms over retry-after and falls back to retry-after seconds", async () => {
+  const q = { q0000: { type: "noul", instructions: {}, criteria: { true: "y", false: "n" } } } as Record<string, Question>;
+  for (const headers of [
+    { "retry-after-ms": "1", "retry-after": "60" },
+    { "retry-after": "0.01" },
+  ] as const) {
+    let calls = 0;
+    const jev = new Jev({
+      apiKey: "k",
+      retries: 0,
+      rateLimitWaitMs: 5_000,
+      pacer: new Pacer(1_000_000, 1_000_000),
+      fetch: async () => ++calls === 1
+        ? new Response("limited", { status: 429, headers })
+        : Response.json({ answers: { q0000: { type: "noul", noul: 0.2 } }, usage: { input_tokens: 1 } }),
+    });
+    const started = Date.now();
+    const res = await jev.ask({}, q);
+    const elapsed = Date.now() - started;
+    assert.ok(res.answers?.q0000);
+    assert.equal(calls, 2);
+    assert.ok(elapsed < 500, `expected retry header to override 5s fallback wait, took ${elapsed}ms`);
+  }
+});
+
 await testAsync("jev: usage is priced at the published input rate", async () => {
   const jev = new Jev({ apiKey: "k" });
   jev.inputTokens = 1_000_000;

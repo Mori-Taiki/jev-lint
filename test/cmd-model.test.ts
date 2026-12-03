@@ -237,3 +237,73 @@ await testAsync("cmd-model: ambient OpenRouter alone suggests a free trial witho
     assert.deepEqual(requests, []);
   });
 });
+
+await testAsync("cmd-model: azure-foundry CLI routes to Foundry endpoint, isolates cache, prices dry-runs, and rejects --base-url", async () => {
+  const previous = process.cwd(), cwd = mkdtempSync(join(tmpdir(), "jev-foundry-cli-")), transport = globalThis.fetch;
+  const keys = [
+    "AZURE_FOUNDRY_ENDPOINT", "AZURE_FOUNDRY_API_KEY", "AZURE_FOUNDRY_ENTRA_TOKEN",
+    "TYPESAFE_API_KEY", "TYPESAFE_BASE_URL", "OPENROUTER_API_KEY",
+  ] as const;
+  const saved = keys.map((k) => [k, process.env[k]] as const);
+  const calls: Array<{ url: string; model: string; apiKey: string | null }> = [];
+  try {
+    mkdirSync(join(cwd, "src"));
+    writeFileSync(join(cwd, "src/a.ts"), "export function identity(n: number) { return n; }\n");
+    process.chdir(cwd);
+    execFileSync("git", ["init", "-q"]);
+    execFileSync("git", ["add", "src"]);
+    for (const k of keys) delete process.env[k];
+    process.env.AZURE_FOUNDRY_ENDPOINT = "https://contoso.services.ai.azure.com";
+    process.env.AZURE_FOUNDRY_API_KEY = "foundry-key-1";
+
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      calls.push({ url: String(url), model: body.model, apiKey: new Headers(init?.headers).get("api-key") });
+      const answers = Object.fromEntries(Object.keys(body.questions).map((id) => [id, { type: "noul", noul: 0.1 }]));
+      return Response.json({ model: "microsoft-decision-1.1", answers, usage: { input_tokens: 100, output_tokens: 1 } });
+    };
+
+    const args = ["run", "typescript/fn-name-promises", "src", "--no-config", "--cache", "cache", "--json", "--model", "azure-foundry:decision-1.1"];
+    const dry = await cli([...args, "--dry-run"]);
+    assert.equal(dry.code, 0, dry.log);
+    assert.equal(calls.length, 0);
+    assert.equal(dry.value.usd, (dry.value.tokens / 1_000_000) * 0.042);
+    assert.match(String(dry.value.estimateNote), /32K/);
+    const dryText: string[] = [];
+    assert.equal(await main(["run", "typescript/fn-name-promises", "src", "--no-config", "--dry-run", "--model", "azure-foundry:decision-1.1"], { out: (line) => dryText.push(line), log: () => {} }), 0);
+    assert.match(dryText.join("\n"), /Estimate uses the .*32K/);
+
+    const override = await cli([...args, "--base-url", "https://attacker.services.ai.azure.com"]);
+    assert.equal(override.code, 2);
+    assert.match(override.log, /base-url/);
+    assert.equal(calls.length, 0);
+
+    const live = await cli(args);
+    assert.equal(live.code, 0, live.log);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.url, "https://contoso.services.ai.azure.com/providers/microsoft/v1/systemone");
+    assert.equal(calls[0]!.model, "decision-1.1");
+    assert.equal(calls[0]!.apiKey, "foundry-key-1");
+    assert.ok(existsSync(modelCachePath(join(process.cwd(), "cache"), "azure-foundry:decision-1.1")!));
+
+    const cached = await cli(args);
+    assert.equal(cached.code, 0, cached.log);
+    assert.equal(calls.length, 1);
+
+    const doc = await cli(["doctor", "--no-config", "--json", "--model", "azure-foundry:decision-1.1"]);
+    const apiKeyCheck = doc.value.checks.find((c: { id: string }) => c.id === "api-key");
+    assert.equal(apiKeyCheck.status, "available");
+
+    delete process.env.AZURE_FOUNDRY_API_KEY;
+    const missing = await cli(["--no-config", "--json", "--model", "azure-foundry:decision-1.1"]);
+    assert.equal(missing.code, 3);
+    assert.match(missing.log, /AZURE_FOUNDRY_API_KEY/);
+    assert.equal(calls.length, 1);
+  } finally {
+    globalThis.fetch = transport;
+    process.chdir(previous);
+    rmSync(cwd, { recursive: true, force: true });
+    for (const [k, v] of saved) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+});
+
